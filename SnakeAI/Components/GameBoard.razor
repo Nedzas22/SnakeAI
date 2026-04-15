@@ -1,0 +1,365 @@
+@using SnakeAI.Models
+@using SnakeAI.Services
+@inject AStarService        AStarSvc
+@inject GreedyBFSService    GreedyBfsSvc
+@inject BfsService          BfsSvc
+@inject HillClimbingService HillClimbingSvc
+@implements IDisposable
+
+<div class="game-wrapper">
+    <div class="game-header">
+        <div class="score-box">
+            <span class="score-label">Taškai</span>
+            <span class="score-value">@_score</span>
+        </div>
+        <div class="score-box">
+            <span class="score-label">Rekordas</span>
+            <span class="score-value">@_bestScore</span>
+        </div>
+        <div class="score-box">
+            <span class="score-label">Ilgis</span>
+            <span class="score-value">@(_snake?.Body.Count ?? 0)</span>
+        </div>
+    </div>
+
+    <div class="game-area" @onkeydown="OnKeyDown" tabindex="0" @ref="_gameArea">
+        <!-- SVG žaidimo lenta -->
+        <svg width="@(Snake.BoardWidth * CellSize)" height="@(Snake.BoardHeight * CellSize)"
+             class="game-board @(_gameOver ? "game-over-board" : "")">
+
+            <rect width="100%" height="100%" fill="#161616"/>
+            @for (int x = 0; x <= Snake.BoardWidth; x++)
+            {
+                int lx = x * CellSize;
+                <line x1="@lx" y1="0" x2="@lx" y2="@(Snake.BoardHeight * CellSize)"
+                      stroke="#222" stroke-width="1"/>
+            }
+            @for (int y = 0; y <= Snake.BoardHeight; y++)
+            {
+                int ly = y * CellSize;
+                <line x1="0" y1="@ly" x2="@(Snake.BoardWidth * CellSize)" y2="@ly"
+                      stroke="#222" stroke-width="1"/>
+            }
+
+            <!-- A* kelias (tik AI režime) -->
+            @if (_aiMode && _path.Count > 1)
+            {
+                @for (int i = 1; i < _path.Count - 1; i++)
+                {
+                    var p = _path[i];
+                    int px = p.X * CellSize + CellSize / 2;
+                    int py = p.Y * CellSize + CellSize / 2;
+                    <circle cx="@px" cy="@py" r="2" fill="#4a8a44" opacity="0.6"/>
+                }
+            }
+
+            <!-- Survival mode indikatorius -->
+            @if (_aiMode && CurrentAI.IsSurvivalMode && _snake is not null && !_gameOver)
+            {
+                var h = _snake.Head;
+                <rect x="@(h.X * CellSize)" y="@(h.Y * CellSize)"
+                      width="@CellSize" height="@CellSize"
+                      fill="none" stroke="#a05030" stroke-width="1" opacity="0.9"/>
+            }
+
+            <!-- Maistas -->
+            @if (_food is not null)
+            {
+                int fx = _food.Position.X * CellSize + CellSize / 2;
+                int fy = _food.Position.Y * CellSize + CellSize / 2;
+                <circle cx="@fx" cy="@fy" r="@(CellSize/2 - 3)" fill="#c0392b"/>
+            }
+
+            <!-- Gyvatės kūnas -->
+            @if (_snake is not null)
+            {
+                var bodyList = _snake.Body.ToList();
+                @for (int i = bodyList.Count - 1; i > 0; i--)
+                {
+                    var seg   = bodyList[i];
+                    double t  = 1.0 - (double)i / bodyList.Count;
+                    int green = (int)(100 + t * 60);
+                    <rect x="@(seg.X * CellSize + 1)"
+                          y="@(seg.Y * CellSize + 1)"
+                          width="@(CellSize - 2)"
+                          height="@(CellSize - 2)"
+                          fill="rgb(20, @green, 35)"
+                          rx="2"/>
+                }
+
+                <!-- Galva -->
+                @if (bodyList.Count > 0)
+                {
+                    var head = bodyList[0];
+                    var (ex1, ey1, ex2, ey2) = GetEyePositions(head, _snake.CurrentDirection);
+                    <rect x="@(head.X * CellSize + 1)"
+                          y="@(head.Y * CellSize + 1)"
+                          width="@(CellSize - 2)"
+                          height="@(CellSize - 2)"
+                          fill="#5ab850"
+                          rx="3"/>
+                    <circle cx="@ex1" cy="@ey1" r="2" fill="#111"/>
+                    <circle cx="@ex2" cy="@ey2" r="2" fill="#111"/>
+                }
+            }
+
+            <!-- Žaidimo pabaigos perdanga -->
+            @if (_gameOver)
+            {
+                <rect width="100%" height="100%" fill="rgba(0,0,0,0.65)"/>
+                @((MarkupString)"<text x=\"50%\" y=\"44%\" text-anchor=\"middle\" fill=\"#ddd\" font-size=\"22\" font-family=\"sans-serif\" font-weight=\"600\">Žaidimas baigtas</text>")
+                @((MarkupString)$"<text x=\"50%\" y=\"56%\" text-anchor=\"middle\" fill=\"#aaa\" font-size=\"14\" font-family=\"sans-serif\">Taškai: {_score}</text>")
+                @((MarkupString)"<text x=\"50%\" y=\"66%\" text-anchor=\"middle\" fill=\"#666\" font-size=\"12\" font-family=\"sans-serif\">Spausk Restart</text>")
+            }
+
+            <!-- Pradžios ekranas -->
+            @if (!_started)
+            {
+                <rect width="100%" height="100%" fill="rgba(0,0,0,0.6)"/>
+                @((MarkupString)"<text x=\"50%\" y=\"44%\" text-anchor=\"middle\" fill=\"#ddd\" font-size=\"24\" font-family=\"sans-serif\" font-weight=\"600\">Snake AI</text>")
+                @((MarkupString)"<text x=\"50%\" y=\"56%\" text-anchor=\"middle\" fill=\"#888\" font-size=\"13\" font-family=\"sans-serif\">Pasirinkite režimą žemiau</text>")
+            }
+        </svg>
+    </div>
+
+    <!-- Valdymo skydelis -->
+    <div class="controls">
+        <div class="btn-group">
+            <button class="btn @(!_aiMode && _started ? "btn-active" : "")"
+                    @onclick="StartHuman">
+                Žaisti pačiam
+            </button>
+            <button class="btn @(_aiMode && _started ? "btn-active" : "")"
+                    @onclick="StartAI">
+                AI režimas
+            </button>
+            <button class="btn" @onclick="Restart">
+                Restart
+            </button>
+        </div>
+
+        @if (_aiMode)
+        {
+            <div class="algo-select">
+                <label>Algoritmas
+                    <select @bind="_selectedAlg">
+                        <option value="0">A*</option>
+                        <option value="1">Greedy Best-First</option>
+                        <option value="2">BFS</option>
+                        <option value="3">Hill Climbing</option>
+                    </select>
+                </label>
+            </div>
+
+            <div class="speed-control">
+                <label>
+                    <span>Greitis: @_aiSpeed ms</span>
+                    <input type="range" min="50" max="300" step="25"
+                           value="@_aiSpeed"
+                           @oninput="OnSpeedChange"/>
+                </label>
+            </div>
+
+            <div class="ai-status">
+                @if (CurrentAI.IsSurvivalMode && _started && !_gameOver)
+                {
+                    <span class="status-survival">Survival mode</span>
+                }
+                else if (_started && !_gameOver)
+                {
+                    <span class="status-astar">@CurrentAI.Name — @_path.Count žingsnių</span>
+                }
+            </div>
+        }
+        else if (_started && !_gameOver)
+        {
+            <div class="key-hint">
+                Valdymas: ↑ ↓ ← → rodyklių mygtukai
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    private const int CellSize = 24;
+
+    private Snake?      _snake;
+    private Food?       _food;
+    private bool        _gameOver    = false;
+    private bool        _started     = false;
+    private bool        _aiMode      = false;
+    private int         _score       = 0;
+    private int         _bestScore   = 0;
+    private List<Point> _path        = new();
+    private int         _aiSpeed     = 100;
+    private int         _selectedAlg = 0;
+
+    private ISnakeAI CurrentAI => _selectedAlg switch
+    {
+        1 => GreedyBfsSvc,
+        2 => BfsSvc,
+        3 => HillClimbingSvc,
+        _ => AStarSvc
+    };
+
+    private System.Threading.Timer? _timer;
+    private ElementReference        _gameArea;
+
+    // ─────────────────────────────────────────────────────────────
+    //  Žaidimo paleidimas
+    // ─────────────────────────────────────────────────────────────
+
+    private void StartHuman()
+    {
+        _aiMode = false;
+        InitGame();
+        StartTimer(150);
+        _ = FocusGameArea();
+    }
+
+    private void StartAI()
+    {
+        _aiMode = true;
+        InitGame();
+        StartTimer(_aiSpeed);
+    }
+
+    private void Restart()
+    {
+        if (_aiMode) StartAI();
+        else         StartHuman();
+    }
+
+    private void InitGame()
+    {
+        _timer?.Dispose();
+        _snake    = new Snake();
+        _food     = new Food(_snake.GenerateFoodPosition());
+        _gameOver = false;
+        _started  = true;
+        _score    = 0;
+        _path     = new List<Point>();
+        StateHasChanged();
+    }
+
+    private void StartTimer(int intervalMs)
+    {
+        _timer?.Dispose();
+        _timer = new System.Threading.Timer(_ =>
+        {
+            InvokeAsync(GameTick);
+        }, null, intervalMs, intervalMs);
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  Žaidimo ciklas
+    // ─────────────────────────────────────────────────────────────
+
+    private void GameTick()
+    {
+        if (_snake is null || _food is null || _gameOver) return;
+
+        // AI: nustatome kryptį prieš judant
+        if (_aiMode)
+        {
+            var state = _snake.CreateGameState(_food);
+            var dir   = CurrentAI.GetNextMove(state);
+            _path     = CurrentAI.GetCurrentPath();
+            if (dir != Direction.None)
+                _snake.SetDirection(dir);
+        }
+
+        bool ate = _snake.Move(_food);
+
+        if (_snake.IsDead)
+        {
+            _gameOver = true;
+            if (_score > _bestScore) _bestScore = _score;
+            _timer?.Dispose();
+        }
+        else if (ate)
+        {
+            _score++;
+            _food.Relocate(_snake.GenerateFoodPosition());
+            // Atnaujiname kelią po valgio
+            if (_aiMode)
+            {
+                var state = _snake.CreateGameState(_food);
+                _path = CurrentAI.GetCurrentPath();
+            }
+        }
+
+        StateHasChanged();
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  Klaviatūros valdymas (tik žmogaus režimas)
+    // ─────────────────────────────────────────────────────────────
+
+    private void OnKeyDown(KeyboardEventArgs e)
+    {
+        if (_aiMode || _snake is null) return;
+
+        var dir = e.Key switch
+        {
+            "ArrowUp"    or "w" or "W" => Direction.Up,
+            "ArrowDown"  or "s" or "S" => Direction.Down,
+            "ArrowLeft"  or "a" or "A" => Direction.Left,
+            "ArrowRight" or "d" or "D" => Direction.Right,
+            _ => Direction.None
+        };
+
+        if (dir != Direction.None)
+            _snake.SetDirection(dir);
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  Greičio keitimas
+    // ─────────────────────────────────────────────────────────────
+
+    private void OnSpeedChange(ChangeEventArgs e)
+    {
+        if (int.TryParse(e.Value?.ToString(), out int val))
+        {
+            _aiSpeed = val;
+            if (_aiMode && _started && !_gameOver)
+                StartTimer(_aiSpeed);
+        }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  Akių pozicijos pagal kryptį
+    // ─────────────────────────────────────────────────────────────
+
+    private static (double ex1, double ey1, double ex2, double ey2)
+        GetEyePositions(Point head, Direction dir)
+    {
+        double cx = head.X * CellSize + CellSize / 2.0;
+        double cy = head.Y * CellSize + CellSize / 2.0;
+        double offset = CellSize * 0.22;
+        double fwd    = CellSize * 0.25;
+
+        return dir switch
+        {
+            Direction.Right => (cx + fwd, cy - offset, cx + fwd, cy + offset),
+            Direction.Left  => (cx - fwd, cy - offset, cx - fwd, cy + offset),
+            Direction.Up    => (cx - offset, cy - fwd, cx + offset, cy - fwd),
+            _               => (cx - offset, cy + fwd, cx + offset, cy + fwd)
+        };
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    //  Fokusavimas ir valymas
+    // ─────────────────────────────────────────────────────────────
+
+    private async Task FocusGameArea()
+    {
+        try { await Task.Delay(50); }
+        catch { /* ignore */ }
+    }
+
+    public void Dispose()
+    {
+        _timer?.Dispose();
+    }
+}
